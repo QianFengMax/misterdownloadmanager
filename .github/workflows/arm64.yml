@@ -1,0 +1,99 @@
+# Minimal: build Mister Download Manager for Windows on ARM (aarch64) only, on GitHub's own
+# Windows on ARM runners (windows-11-arm), and upload the installer and the zips as one artifact.
+# Nothing here publishes a release, signs anything, runs the full test suite or phones home.
+#
+# It mirrors .github/workflows/release.yml's `windows` job for the arm64 leg, minus SignPath and
+# minus the tests, and adds the steps that job leaves to the x64 `windows-installers` job
+# (Inno Setup makes every installer, whatever its processor).
+name: Windows ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  arm64:
+    name: windows-arm64
+    # A cold build is about 45 minutes; a stuck or long-queued ARM runner is cut off instead of
+    # holding the job for GitHub's 6 hours.
+    timeout-minutes: 120
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Windows on ARM's runner may come without rustup: rustup's own installer, checked.
+      - name: rustup
+        shell: pwsh
+        run: |
+          if (Get-Command rustup -ErrorAction SilentlyContinue) { exit 0 }
+          $url = "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe"
+          $exe = "$env:RUNNER_TEMP\rustup-init.exe"
+          Invoke-WebRequest $url -OutFile $exe
+          $want = (Invoke-WebRequest "$url.sha256").Content.Split()[0]
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) { throw "rustup-init's checksum doesn't match" }
+          & $exe -y --default-toolchain none --profile minimal
+          if ($LASTEXITCODE) { throw "rustup-init failed" }
+          "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arm64-
+
+      # LLVM (clang and libclang) for BoringSSL's and AWS-LC's assembly and bindings on ARM64:
+      # .cargo/windows-arm64.cmake says why (no NASM there).
+      - name: LLVM
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            choco install llvm --no-progress -y
+          }
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      # Inno Setup 6.3 or later: the installer and the portable/plain zips.
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      # No SignPath and no certificate: unsigned. The four programs are built --release for
+      # aarch64-pc-windows-msvc, the extension is packed, then mdm.iss and the zips.
+      - name: Installer and portable zip
+        shell: pwsh
+        run: ./tools/installer/build.ps1 -Arch arm64
+
+      # The programs on the machine that built them, for this processor: the app downloads a file
+      # and gets it whole (tools/installer/smoke.py).
+      - name: Smoke test
+        run: python tools/installer/smoke.py target/aarch64-pc-windows-msvc/release arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: |
+            target/dist/MisterDownloadManager-*-setup-arm64.exe
+            target/dist/MisterDownloadManager-*-portable-arm64.zip
+            target/dist/MisterDownloadManager-*-arm64.zip
+            target/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
