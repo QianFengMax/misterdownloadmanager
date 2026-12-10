@@ -3579,12 +3579,21 @@ const CASES = {
       let kept = [];
       let folders = [];
       const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).forEach((f) => (f.isDirectory() ? (folders.push(path.relative(t.dl, path.join(d, f.name))), walk(path.join(d, f.name))) : kept.push(path.relative(t.dl, path.join(d, f.name)))));
-      await sleep(1000);
-      for (const end = Date.now() + 9000; ; await sleep(250)) {
+      // The browser done with them first: the add-on's drop() erases each download MDM took, as
+      // its last step, so none of the case's addresses is left in Chromium's list. Then the
+      // folder, until a cancelled download's file is gone too (the verdict is below).
+      if (page) {
+        const urls = JSON.stringify(files.map(([url]) => url));
+        await until("the browser's own downloads of them erased", 10000, () =>
+          page.evaluate(`chrome.downloads.search({}).then((l) => !l.some((d) => ${urls}.includes(d.url)))`).catch(() => false),
+        ).catch(() => {});
+      }
+      const noneKept = () => {
         [kept, folders] = [[], []];
         walk(t.dl);
-        if (!kept.length || Date.now() > end) break;
-      }
+        return !kept.length;
+      };
+      await until("no file kept by the browser", 9000, noneKept).catch(() => {});
       if (kept.length) {
         // What the browser says of them (Chromium: the stand-in's own view of its downloads).
         const said = page ? await page.evaluate(`chrome.downloads.search({}).then((l) => JSON.stringify(l.map((d) => [d.id, d.state, d.paused, d.exists, d.error || "", d.filename])))`).catch((e) => e.message) : "";
