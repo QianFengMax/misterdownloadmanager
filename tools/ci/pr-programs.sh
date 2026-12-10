@@ -91,10 +91,13 @@ fi
   echo "build: $build"
   echo "run: ${GITHUB_RUN_ID:-}"
 } > "$out/BUILD.txt"
-sums=$(cd "$out" && for f in *; do
-  case "$f" in BUILD.txt|SHA256SUMS) ;; *) echo "$(sha256_of "$f")  $f" ;; esac
-done)
-echo "$sums" > "$out/SHA256SUMS"
+# (No `case` inside `$(...)`: macOS's bash 3.2 can't parse its patterns' parentheses there.)
+for f in "$out"/*; do
+  f=${f##*/}
+  if [ "$f" != BUILD.txt ] && [ "$f" != SHA256SUMS ]; then
+    echo "$(sha256_of "$out/$f")  $f"
+  fi
+done > "$out/SHA256SUMS"
 ls -l "$out"
 echo "name=$name" >> "$GITHUB_OUTPUT"
 if command -v cygpath > /dev/null; then echo "dir=$(cygpath -w "$out")" >> "$GITHUB_OUTPUT"
