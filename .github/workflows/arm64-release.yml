@@ -58,6 +58,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
+      name: ${{ steps.pick.outputs.name }}
       build: ${{ steps.pick.outputs.build }}
     steps:
       - name: The newest upstream release, against this fork's
@@ -78,6 +79,29 @@ jobs:
           fi
           [ -n "$tag" ] || { echo "no tag to build" >&2; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The release's name here: the tag itself, unless it is main (below), whose version
+          # comes from Cargo.toml.
+          echo "name=$tag" >> "$GITHUB_OUTPUT"
+          # main is the one ref whose ARM64 packaging exists before a release carries it. It
+          # gets a version of its own (0.6.0-pre.1, Cargo.toml's) rather than upstream's newest
+          # tag, so it can never be mistaken for that release or sort below it.
+          if [ "$tag" = "main" ]; then
+            vtag=$(gh api "repos/$UPSTREAM/contents/Cargo.toml?ref=main" \
+              -H "Accept: application/vnd.github.raw" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+            [ -n "$vtag" ] || { echo "Cargo.toml on main has no version" >&2; exit 1; }
+            # A pre-release (X.Y.Z-pre.N) is what main carries between releases; a released
+            # version on main means the release already has the code, so its own tag is right.
+            echo "name=v$vtag" >> "$GITHUB_OUTPUT"
+            have=$(gh api "repos/$FORK/releases/tags/v$vtag" --jq .tag_name 2>/dev/null || true)
+            if [ "$have" = "v$vtag" ]; then
+              echo "main is at $vtag, already published here: nothing to do"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "building main ($vtag)"
+              echo "build=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
           # A pre-release is never published (tools/release/version.py check refuses one too).
           case "${tag#v}" in
             *-*) echo "::warning::$tag is a pre-release: nothing to publish"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
@@ -87,10 +111,22 @@ jobs:
           if [ "$have" = "$tag" ]; then
             echo "$tag is already published here: nothing to do"
             echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "building $tag"
-            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # ARM64 packaging has to exist in that tag. Upstream's Windows on ARM support is on
+          # main only: every release so far (v0.5.2 and earlier) has a tools/installer/build.ps1
+          # without -Arch, which builds x64 and nothing else, and no smoke.py. Compiling arm64
+          # with that script is what a first run of this workflow did: Rust produced ARM64
+          # programs, Inno Setup packed them under the x64 names, and the smoke test failed.
+          # So: build only what the tag can actually package, and say so when it can't.
+          if ! gh api "repos/$UPSTREAM/contents/tools/installer/build.ps1?ref=$tag" \
+               -H "Accept: application/vnd.github.raw" 2>/dev/null | grep -q 'ValidateSet.*arm64'; then
+            echo "::warning::$tag has no ARM64 packaging (tools/installer/build.ps1 there has no -Arch arm64; GitHub's Windows on ARM support is on main only). Nothing built. Re-run this workflow with tag=main to build the next release's ARM64 files."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "building $tag"
+          echo "build=true" >> "$GITHUB_OUTPUT"
 
       # A release nobody can update to is worse than none: without the key, stop before building.
       - name: The signing key is there
@@ -192,19 +228,23 @@ jobs:
         working-directory: src
         run: python tools/installer/smoke.py target/aarch64-pc-windows-msvc/release arm64
 
-      # The programs say which version they are: the release's.
+      # The programs say which version they are: the tag's, or for main the pre-release that
+      # Cargo.toml names there (which is what the artifact and the release are called).
       - name: The version built is the tag's
         shell: pwsh
         working-directory: src
         run: |
-          $v = "${{ needs.plan.outputs.tag }}".TrimStart("v")
-          $got = (python tools/release/version.py get).Trim()
-          if ($got -ne $v) { throw "the tag is $v but Cargo.toml says $got" }
+          $want = "${{ needs.plan.outputs.name }}"
+          $got = "v" + (python tools/release/version.py get).Trim()
+          if ($got -ne $want) { throw "this build is $got but it is being published as $want" }
           "version $got"
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64
+          # ffmpeg-builds.txt is main's alone (v0.5.2's build.ps1 writes none), so a missing
+          # one must not fail the step: @v4 treats a listed path that matches nothing as an
+          # error only when nothing at all matched, which the programs always do.
           path: |
             src/target/dist/MisterDownloadManager-*
             src/target/dist/SHA256SUMS.txt
@@ -261,9 +301,13 @@ jobs:
           if ($LASTEXITCODE) { throw "importing the signing key failed" }
           Remove-Item $key
           # ffmpeg-builds.txt: MDM installs ffmpeg only from a list this key signed
-          # (crates/tools/src/ffmpeg.rs). It ships beside SHA256SUMS.txt, not in it.
-          if (-not (Test-Path dist/ffmpeg-builds.txt)) { throw "no ffmpeg-builds.txt to sign" }
-          foreach ($f in "SHA256SUMS.txt", "ffmpeg-builds.txt") {
+          # (crates/tools/src/ffmpeg.rs). It ships beside SHA256SUMS.txt, not in it. Older
+          # versions of MDM have no such list (v0.5.2's ffmpeg code knows only BtbN's own
+          # releases), so it is signed only when the release carries one.
+          $sign = @("SHA256SUMS.txt")
+          if (Test-Path dist/ffmpeg-builds.txt) { $sign += "ffmpeg-builds.txt" }
+          else { "::notice::this release carries no ffmpeg-builds.txt: signing SHA256SUMS.txt only" }
+          foreach ($f in $sign) {
             $p = Join-Path dist $f
             gpg --homedir $gh --batch --yes --detach-sign --local-user $env:FPR --output "$p.sig" $p
             if ($LASTEXITCODE) { throw "signing $f failed" }
@@ -276,11 +320,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          NAME: ${{ needs.plan.outputs.name }}
         run: |
           $files = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
           $notes = @"
-          Windows on ARM (ARM64), native, built from upstream's ``$env:TAG`` with this fork's own
+          Windows on ARM (ARM64), native, built from upstream's ``$env:NAME`` with this fork's own
           release feed and signing key.
 
           The installer needs no Visual C++ runtime: the C runtime is built into the programs.
@@ -290,5 +334,11 @@ jobs:
           (fingerprint ``4504764674420F173D1CDEF48B525161A57B64A2``); copies of MDM built by this
           fork update themselves from the releases here.
           "@
-          gh release create $env:TAG @files --repo $env:FORK --title "Mister Download Manager $env:TAG (Windows ARM64)" --notes $notes
+          gh release create $env:NAME @files --repo $env:FORK --title "Mister Download Manager $env:NAME (Windows ARM64)" --notes $notes
           if ($LASTEXITCODE) { throw "publishing the release failed" }
+          # Not marked "pre-release" on GitHub even when the version is one (main's -pre.N),
+          # though GitHub's own releases are. That flag would keep it out of
+          # releases/latest, which is exactly the address the update check reads
+          # (gh api repos/<fork>/releases/latest), so copies of MDM built here could never
+          # update to it. The version number itself still says it is a pre-release.
+          "published $env:NAME"
