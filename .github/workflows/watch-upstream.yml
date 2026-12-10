@@ -1,0 +1,81 @@
+# Tells this fork's arm64-release.yml when upstream publishes a release.
+#
+# GitHub has no cross-repository release trigger: a workflow only sees its own repository's
+# events, so something has to look. This asks upstream every six hours, and when the newest
+# release there isn't the one already published here, it sends `upstream-release` to this
+# repository, which starts arm64-release.yml at once.
+#
+# The token: starting a workflow needs a write to this repository, and a workflow's own
+# GITHUB_TOKEN may not start another workflow (GitHub's rule against recursion). So the owner
+# makes one fine-grained personal access token -- this repository only, Contents: read and
+# write -- and saves it as the secret UPSTREAM_WATCH_TOKEN.
+#
+# No token yet? This says so and stops; arm64-release.yml's own daily schedule still covers it,
+# so a release is never missed for long, only built late.
+name: Watch upstream releases
+
+'on':
+  schedule:
+    # Every six hours. GitHub can delay a scheduled run under load; the daily check inside
+    # arm64-release.yml is the backstop.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: anefzaoui/misterdownloadmanager
+  FORK: QianFengMax/misterdownloadmanager
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Upstream's newest release, against this fork's
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          [ -n "$tag" ] || { echo "upstream has no release" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upstream's newest: $tag"
+          # Already published here? Then nothing to do, which is the usual answer.
+          have=$(gh api "repos/$FORK/releases/tags/$tag" --jq .tag_name 2>/dev/null || true)
+          if [ "$have" = "$tag" ]; then
+            echo "$tag is already published here: nothing to do"
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$tag isn't published here yet"
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tell this fork to build it
+        if: steps.pick.outputs.missing == 'true'
+        env:
+          TOKEN: ${{ secrets.UPSTREAM_WATCH_TOKEN }}
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::UPSTREAM_WATCH_TOKEN isn't set, so $TAG can't be built from here. Make a fine-grained personal access token for this repository with Contents: read and write and save it as the secret UPSTREAM_WATCH_TOKEN (Settings -> Secrets and variables -> Actions). Until then arm64-release.yml's own daily check builds it, a day late at worst."
+            exit 0
+          fi
+          # The release workflow reads client_payload.tag, so a run by hand and a dispatch are
+          # the same code path.
+          API_URL="https://api.github.com/repos/$FORK/dispatches" \
+          API_TOKEN="$TOKEN" \
+          TAG="$TAG" \
+          python3 - <<'PY'
+          import json, os, urllib.request
+          body = json.dumps({"event_type": "upstream-release", "client_payload": {"tag": os.environ["TAG"]}}).encode()
+          req = urllib.request.Request(os.environ["API_URL"], data=body, method="POST")
+          req.add_header("Authorization", f"Bearer {os.environ['API_TOKEN']}")
+          req.add_header("Accept", "application/vnd.github+json")
+          req.add_header("Content-Type", "application/json")
+          with urllib.request.urlopen(req) as r:
+              print(f"dispatched upstream-release for {os.environ['TAG']}: HTTP {r.status}")
+          PY
