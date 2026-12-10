@@ -1,4 +1,5 @@
 //! Mister Download Manager's app as a library: `main.rs` is the desktop program that runs it.
+//! (Probe for #2989: CI builds the Linux programs on Ubuntu 24.04. Not to be merged.)
 
 mod app;
 mod archtest;
