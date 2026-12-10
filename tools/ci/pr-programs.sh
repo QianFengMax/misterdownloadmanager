@@ -70,6 +70,13 @@ done
       debug) echo "A debug build (the tests' own), not optimised: fine for a functional review, slower than a release." ;;
       release-win7) echo "Windows 7's build (Rust's win7 target, release without link-time optimisation and without default features, so without the browser-like connection); it runs on Windows 7 SP1 to 11." ;;
     esac
+    # Linux: built on the runner's system, it needs that system's C library or a newer one.
+    case "$system" in linux*)
+      glibc=$(objdump -T "$out/misterdownloadmanager" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)
+      if [ -n "$glibc" ]; then
+        echo "It needs glibc ${glibc#GLIBC_} or newer (the runner's system): an older distribution can't start it."
+      fi ;;
+    esac
     echo "It is the pull request's code: run it only inside a test VM, with \`MDM_DATA_DIR\` set to a folder of its own."
   fi
   echo
