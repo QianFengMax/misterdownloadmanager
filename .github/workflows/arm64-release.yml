@@ -25,7 +25,8 @@
 #     fork/keys/mdm-release-secret.asc (this fork's private key -- never commit it).
 name: Windows ARM64 release
 
-on:
+# Quoted: YAML 1.1 reads a bare `on` as the boolean true, which is a known trap.
+'on':
   # Sent by this fork's watch-upstream.yml, which is the only way GitHub lets one repository
   # react to another's releases without a bot account.
   repository_dispatch:
@@ -36,7 +37,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Upstream tag to build (empty: the newest release)
+        description: Upstream tag to build. Empty builds the newest release.
         type: string
         required: false
 
