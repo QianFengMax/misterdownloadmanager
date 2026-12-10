@@ -292,18 +292,29 @@ jobs:
           FPR: 4504764674420F173D1CDEF48B525161A57B64A2
         run: |
           if (-not $env:KEY) { throw "MDM_RELEASE_KEY isn't set" }
+          # The secret has to arrive as an armored key with its line breaks. A secret saved
+          # from a PowerShell pipeline can lose them (it arrives as one long line, or with a
+          # trailing newline that turns into a blank "entry"), and gpg then says only
+          # "no valid OpenPGP data found". So: write it byte for byte, then check it reads as
+          # a key before using it, and say what came in when it doesn't.
+          $keyPath = Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc"
+          [IO.File]::WriteAllText($keyPath, $env:KEY.Trim() + "`n", (New-Object Text.UTF8Encoding $false))
+          $head = ($env:KEY -split "`r?`n")[0]
+          if ($head -notmatch '^-----BEGIN PGP PRIVATE KEY BLOCK-----') {
+            throw "MDM_RELEASE_KEY doesn't start with '-----BEGIN PGP PRIVATE KEY BLOCK-----' -- it is $($env:KEY.Length) characters and starts '$($head.Substring(0, [Math]::Min(40, $head.Length)))'. Save the secret from fork/keys/mdm-release-secret.asc again, keeping the file's line breaks."
+          }
           # Git for Windows' gpg is an MSYS program: it reads --homedir and every path it is
           # given as a POSIX one (/d/a/...), not as the Windows one PowerShell builds
-          # (D:\a\...), and a Windows path silently becomes a nonsense keybox name
+          # (D:\a\...), and a Windows path becomes a nonsense keybox name
           # ("No such file or directory", then "no valid OpenPGP data found"). cygpath
           # converts, and ships with Git for Windows like gpg does.
-          $gh = (cygpath -u "$env:RUNNER_TEMP/gnupg").Trim()
-          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "gnupg") | Out-Null
-          $key = (cygpath -u "$env:RUNNER_TEMP/mdm-release-secret.asc").Trim()
-          Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc") $env:KEY
-          gpg --homedir $gh --batch --quiet --import $key
+          $ghDir = Join-Path $env:RUNNER_TEMP "gnupg"
+          New-Item -ItemType Directory -Force $ghDir | Out-Null
+          $gh = (cygpath -u $ghDir).Trim()
+          $key = (cygpath -u $keyPath).Trim()
+          gpg --homedir $gh --batch --import $key
           if ($LASTEXITCODE) { throw "importing the signing key failed" }
-          Remove-Item (Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc")
+          Remove-Item $keyPath
           # ffmpeg-builds.txt: MDM installs ffmpeg only from a list this key signed
           # (crates/tools/src/ffmpeg.rs). It ships beside SHA256SUMS.txt, not in it. Older
           # versions of MDM have no such list (v0.5.2's ffmpeg code knows only BtbN's own
