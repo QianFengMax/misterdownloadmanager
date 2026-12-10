@@ -292,14 +292,18 @@ jobs:
           FPR: 4504764674420F173D1CDEF48B525161A57B64A2
         run: |
           if (-not $env:KEY) { throw "MDM_RELEASE_KEY isn't set" }
-          # The runner's gpg (Git for Windows') makes a home of its own for this.
-          $gh = Join-Path $env:RUNNER_TEMP "gnupg"
-          New-Item -ItemType Directory -Force $gh | Out-Null
-          $key = Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc"
-          Set-Content -Encoding ascii $key $env:KEY
+          # Git for Windows' gpg is an MSYS program: it reads --homedir and every path it is
+          # given as a POSIX one (/d/a/...), not as the Windows one PowerShell builds
+          # (D:\a\...), and a Windows path silently becomes a nonsense keybox name
+          # ("No such file or directory", then "no valid OpenPGP data found"). cygpath
+          # converts, and ships with Git for Windows like gpg does.
+          $gh = (cygpath -u "$env:RUNNER_TEMP/gnupg").Trim()
+          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "gnupg") | Out-Null
+          $key = (cygpath -u "$env:RUNNER_TEMP/mdm-release-secret.asc").Trim()
+          Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc") $env:KEY
           gpg --homedir $gh --batch --quiet --import $key
           if ($LASTEXITCODE) { throw "importing the signing key failed" }
-          Remove-Item $key
+          Remove-Item (Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc")
           # ffmpeg-builds.txt: MDM installs ffmpeg only from a list this key signed
           # (crates/tools/src/ffmpeg.rs). It ships beside SHA256SUMS.txt, not in it. Older
           # versions of MDM have no such list (v0.5.2's ffmpeg code knows only BtbN's own
@@ -308,7 +312,8 @@ jobs:
           if (Test-Path dist/ffmpeg-builds.txt) { $sign += "ffmpeg-builds.txt" }
           else { "::notice::this release carries no ffmpeg-builds.txt: signing SHA256SUMS.txt only" }
           foreach ($f in $sign) {
-            $p = Join-Path dist $f
+            # Same POSIX-path rule as --homedir above: gpg signs what these name.
+            $p = (cygpath -u (Join-Path $PWD "dist/$f")).Trim()
             gpg --homedir $gh --batch --yes --detach-sign --local-user $env:FPR --output "$p.sig" $p
             if ($LASTEXITCODE) { throw "signing $f failed" }
             gpg --homedir $gh --batch --verify "$p.sig" $p
